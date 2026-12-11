@@ -43,6 +43,7 @@ const S = {
     matchType: 'auto',
     matchRule: 'balance',  // 매칭 규칙: balance(기존) | same(같은 급수) | similar(±1단계)
     selectedIds: [],
+    pairs: [],          // 고정 파트너 [[playerId, playerId], ...]
     sheetMembers: [],
     matchHistory: [],   // 과거 매칭 조합 기록 (Set of sorted id strings)
     gameTypeHistory: [], // 게임 타입 히스토리 (남복/여복/혼복 비율 추적)
@@ -436,6 +437,7 @@ function removePlayer(pid) {
     if (p?.status === 'playing') { toast('게임중 삭제 불가', 'err'); return; }
     S.players = S.players.filter(x => x.id !== pid);
     S.selectedIds = S.selectedIds.filter(x => x !== pid);
+    S.pairs = S.pairs.filter(pr => !pr.includes(pid));
     renderAll();
 }
 
@@ -564,21 +566,110 @@ function bestSplit(four) {
     const combos = [[[0,1],[2,3]], [[0,2],[1,3]], [[0,3],[1,2]]];
     let best = null, bestDiff = Infinity;
     const type = getGameType(four);
-    for (const [aI, bI] of combos) {
-        const tA = aI.map(i => four[i]), tB = bI.map(i => four[i]);
-        if (type === '혼복') {
-            if (tA.filter(p => p.gender === '남').length !== 1) continue;
+    const ids = four.map(p => p.id);
+    // 4명 안에 둘 다 있는 고정 파트너가 서로 다른 팀으로 갈리는 분할인지
+    const splitsPair = tA => S.pairs.some(pr => pr.every(id => ids.includes(id)) && tA.filter(p => pr.includes(p.id)).length === 1);
+    // 1차: 성별 규칙 + 고정 파트너. 불가능하면(동성 페어가 낀 혼복 수동 선택 등) 고정 파트너만 지킴
+    for (const strict of [true, false]) {
+        for (const [aI, bI] of combos) {
+            const tA = aI.map(i => four[i]), tB = bI.map(i => four[i]);
+            if (splitsPair(tA)) continue;
+            if (strict && type === '혼복') {
+                if (tA.filter(p => p.gender === '남').length !== 1) continue;
+            }
+            // 혼합(3:1): 여자가 한쪽 팀에 포함되도록
+            if (strict && type === '혼합') {
+                const fInA = tA.filter(p => p.gender === '여').length;
+                const fInB = tB.filter(p => p.gender === '여').length;
+                if (fInA !== 1 && fInB !== 1) continue; // 여자가 한쪽에 1명
+            }
+            const diff = Math.abs(tA.reduce((s,p) => s+lvVal(p.level),0) - tB.reduce((s,p) => s+lvVal(p.level),0));
+            if (diff < bestDiff) { bestDiff = diff; best = { teamA:tA, teamB:tB, diff }; }
         }
-        // 혼합(3:1): 여자가 한쪽 팀에 포함되도록
-        if (type === '혼합') {
-            const fInA = tA.filter(p => p.gender === '여').length;
-            const fInB = tB.filter(p => p.gender === '여').length;
-            if (fInA !== 1 && fInB !== 1) continue; // 여자가 한쪽에 1명
-        }
-        const diff = Math.abs(tA.reduce((s,p) => s+lvVal(p.level),0) - tB.reduce((s,p) => s+lvVal(p.level),0));
-        if (diff < bestDiff) { bestDiff = diff; best = { teamA:tA, teamB:tB, diff }; }
+        if (best) return best;
     }
-    return best || { teamA:[four[0],four[3]], teamB:[four[1],four[2]], diff:99 };
+    return { teamA:[four[0],four[3]], teamB:[four[1],four[2]], diff:99 };
+}
+
+// ============ 고정 파트너 ============
+const PAIR_WARN_GAMES = 3; // 이 횟수 이상 같이 뛴 페어를 고정 파트너 패널에서 고르면 안내 모달
+
+function partnerOf(id) {
+    const pr = S.pairs.find(x => x.includes(id));
+    return pr ? pr.find(x => x !== id) : null;
+}
+
+/** 페어가 같은 팀으로 편성된 게임 수 (완료 + 진행중 + 대기열) */
+function pairGames([a, b]) {
+    const nameOf = id => S.players.find(p => p.id === id)?.name;
+    const na = nameOf(a), nb = nameOf(b);
+    const done = S.gameLog.filter(g => [g.teamA, g.teamB].some(t => t.some(p => p.name === na) && t.some(p => p.name === nb))).length;
+    const live = [...S.courts.map(c => c.game).filter(Boolean), ...S.queue]
+        .filter(g => [g.teamA, g.teamB].some(t => t.includes(a) && t.includes(b))).length;
+    return done + live;
+}
+
+/** 자동 매칭용: 고정 파트너가 빠짐없이 함께 있고, 같은 팀이 될 수 있는 4명인지 */
+function pairsOK(four) {
+    const ids = four.map(p => p.id);
+    if (!ids.every(id => { const pt = partnerOf(id); return !pt || ids.includes(pt); })) return false;
+    // 혼복(2:2)은 팀마다 남1·여1 → 동성 페어는 같은 팀이 될 수 없음
+    if (getGameType(four) !== '혼복') return true;
+    return !four.some(p => { const pt = four.find(q => q.id === partnerOf(p.id)); return pt && pt.gender === p.gender; });
+}
+
+/** 후보를 상위 N명으로 자를 때 잘려나간 고정 파트너를 다시 넣음 */
+function withPartners(cands, pool) {
+    const extra = cands.map(p => pool.find(q => q.id === partnerOf(p.id))).filter(Boolean);
+    return [...new Set([...cands, ...extra])];
+}
+
+function addPair() {
+    if (S.selectedIds.length !== 2 || S.selectedIds.some(partnerOf)) return;
+    S.pairs.push([...S.selectedIds]);
+    clearSelection(); renderAll(); toast('고정 파트너 등록', 'ok');
+}
+
+function removePair(i, evt) {
+    evt.stopPropagation();
+    S.pairs.splice(i, 1);
+    renderAll();
+}
+
+let _pendingPair = -1;
+/** 고정 파트너 패널에서 페어 클릭 → 두 명을 한 번에 선택 (다시 누르면 해제) */
+function selectPair(i, confirmed) {
+    const pr = S.pairs[i];
+    const ps = (pr || []).map(id => S.players.find(p => p.id === id));
+    if (ps.length !== 2 || ps.some(p => !p)) return;
+    if (ps.every(p => p.selected)) { ps.forEach(p => toggleSelect(p.id)); return; }
+    const busy = ps.find(p => p.status === 'playing' || p.status === 'late' || S.queue.some(g => g.teamA.includes(p.id) || g.teamB.includes(p.id)));
+    if (busy) { toast(`${busy.name}: 게임중 · 늦참 · 대기게임 편성 중에는 선택 불가`, 'info'); return; }
+    if (S.selectedIds.filter(id => !pr.includes(id)).length > 2) { toast('남은 자리가 2명보다 적습니다', 'err'); return; }
+    const n = pairGames(pr);
+    if (n >= PAIR_WARN_GAMES && !confirmed) {
+        _pendingPair = i;
+        $('#pairWarnName').textContent = ps.map(p => p.name).join(' · ');
+        $('#pairWarnInfo').textContent = `오늘 이미 ${n}게임을 같이 들어갔습니다`;
+        $('#modalPairWarn').classList.add('show');
+        return;
+    }
+    ps.filter(p => !p.selected).forEach(p => toggleSelect(p.id));
+}
+
+function renderPairs() {
+    $('#pairCount').textContent = S.pairs.length;
+    const list = $('#pairList');
+    if (!S.pairs.length) { list.innerHTML = '<div class="queue-empty">대기 인원에서 2명 선택 후 "파트너 고정"</div>'; return; }
+    list.innerHTML = S.pairs.map((pr, i) => {
+        const ps = pr.map(id => S.players.find(p => p.id === id)).filter(Boolean);
+        const n = pairGames(pr);
+        return `<div class="pair-chip ${ps.length === 2 && ps.every(p => p.selected) ? 'selected' : ''}" onclick="selectPair(${i})" title="클릭하면 두 명을 매칭에 추가">
+            <span>${ps.map(p => p.name).join(' · ')}</span>
+            <span class="pair-cnt ${n >= PAIR_WARN_GAMES ? 'warn' : ''}">${n}게임</span>
+            <button class="btn-icon" onclick="removePair(${i},event)" title="고정 해제"><i data-lucide="x"></i></button>
+        </div>`;
+    }).join('');
 }
 
 /** Fisher-Yates 셔플 */
@@ -768,6 +859,9 @@ function getDynamicMixedPenalty() {
  * 랜덤 노이즈를 추가해 동일 점수 조합 간 무작위성 보장
  */
 function scoreCombo(four) {
+    // 고정 파트너가 갈리는 조합은 자동 매칭 후보에서 제외
+    if (!pairsOK(four)) return Infinity;
+
     // (0) 최근 N게임 이내 동일 4인 조합 → 매우 큰 패널티
     const repeatDist = recentRepeatDistance(four);
     let repeatPenalty = 0;
@@ -838,7 +932,7 @@ function findBestFour(pool, forcedPlayers) {
     }
 
     const sorted = sortPriority(pool); // 이미 셔플 포함
-    const candidates = sorted.slice(0, Math.min(sorted.length, 16));
+    const candidates = withPartners(sorted.slice(0, Math.min(sorted.length, 16)), pool);
 
     let bestCombo = null;
     let bestScore = Infinity;
@@ -877,7 +971,8 @@ function findBestFourWithForced(pool, forced) {
     if (rest.length < need) return null;
 
     const sorted = sortPriority(rest);
-    const candidates = sorted.slice(0, Math.min(sorted.length, 14));
+    // 강제 포함 선수의 고정 파트너도 후보에 들어오도록 forced까지 넣어 보충한 뒤 forced는 다시 뺌
+    const candidates = withPartners([...forced, ...sorted.slice(0, Math.min(sorted.length, 14))], rest).filter(p => !forcedIds.has(p.id));
 
     let bestCombo = null;
     let bestScore = Infinity;
@@ -1003,8 +1098,9 @@ function pickMixed(pool) {
     const females = pool.filter(p => p.gender === '여');
     if (males.length < 2 || females.length < 2) return null;
 
-    const mPool = sortPriority(males).slice(0, 6);
-    const fPool = sortPriority(females).slice(0, 6);
+    const cands = withPartners([...sortPriority(males).slice(0, 6), ...sortPriority(females).slice(0, 6)], pool);
+    const mPool = cands.filter(p => p.gender === '남');
+    const fPool = cands.filter(p => p.gender === '여');
 
     let bestCombo = null, bestScore = Infinity;
     for (let m1 = 0; m1 < mPool.length; m1++) {
@@ -1183,6 +1279,7 @@ function renderPlayers() {
                 <span class="pr-main">
                     <span class="pr-name-wrap">
                         <span class="pr-name">${p.name}</span>
+                        ${partnerOf(p.id) ? `<i data-lucide="link" class="pr-pair" title="고정 파트너: ${S.players.find(x => x.id === partnerOf(p.id))?.name || ''}"></i>` : ''}
                     </span>
                     <span class="pr-lv lv-${p.level}">${p.level}</span>
                     <span class="pr-gender ${genderCls}">${p.gender}</span>
@@ -1207,6 +1304,7 @@ function renderPlayers() {
 function renderPreview() {
     const area = $('#previewArea');
     const count = S.selectedIds.length;
+    renderPairs(); // 선택 상태·같이 뛴 횟수가 바뀌는 시점이 미리보기와 같음
 
     if (count === 0) {
         area.innerHTML = `<div class="preview-empty"><p>대기 인원에서 4명 선택 또는<br>자동 매칭을 사용하세요</p></div>`;
@@ -1241,7 +1339,7 @@ function renderPreview() {
             </div>
         </div>`;
     } else {
-        area.innerHTML = `<div class="preview-selecting"><span class="count">${count} / 4</span><p style="font-size:.78rem;color:var(--txt2)">${4-count}명 더 선택하세요</p></div>`;
+        area.innerHTML = `<div class="preview-selecting"><span class="count">${count} / 4</span><p style="font-size:.78rem;color:var(--txt2)">${4-count}명 더 선택하세요</p>${count === 2 && !S.selectedIds.some(partnerOf) ? '<button class="btn btn-ghost-sm" style="margin-top:6px" onclick="addPair()"><i data-lucide="link"></i>파트너 고정</button>' : ''}</div>`;
     }
 }
 
@@ -1516,6 +1614,7 @@ function saveState() {
             players: S.players,
             courts: S.courts,        // court.game.startTime(절대 ms) 포함 → 복원 시 경과시간 재계산
             queue: S.queue,
+            pairs: S.pairs,
             matchHistory: S.matchHistory,
             gameTypeHistory: S.gameTypeHistory,
             matchCounter: S.matchCounter,
@@ -1538,6 +1637,7 @@ function applyStateData(data) {
     S.players = data.players;
     S.courts = Array.isArray(data.courts) ? data.courts : [];
     S.queue = Array.isArray(data.queue) ? data.queue : [];
+    S.pairs = Array.isArray(data.pairs) ? data.pairs : [];
     S.matchHistory = Array.isArray(data.matchHistory) ? data.matchHistory : [];
     S.gameTypeHistory = Array.isArray(data.gameTypeHistory) ? data.gameTypeHistory : [];
     S.matchCounter = data.matchCounter || 0;

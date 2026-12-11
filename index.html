@@ -7,7 +7,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@300;400;500;600;700;800;900&family=Outfit:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="styles.css?v=21">
+    <link rel="stylesheet" href="styles.css?v=23">
 
     <!-- PWA -->
     <link rel="manifest" href="manifest.json">
@@ -125,6 +125,11 @@
                     <div class="queue-empty">예정된 게임이 없습니다</div>
                 </div>
             </div>
+            <!-- 고정 파트너: 클릭하면 두 명이 매칭 선택에 추가됨 -->
+            <div class="pair-area">
+                <div class="queue-head"><span><i data-lucide="link"></i>고정 파트너</span><span class="badge" id="pairCount">0</span></div>
+                <div class="pair-list" id="pairList"></div>
+            </div>
         </div>
     </section>
 
@@ -181,6 +186,25 @@
             <button class="btn btn-ghost-sm" onclick="closeModal('modalDelPlayer')">취소</button>
             <div style="flex:1"></div>
             <button class="btn btn-danger-sm" id="btnConfirmDelPlayer">삭제하기</button>
+        </div>
+    </div>
+</div>
+
+<!-- MODAL: 고정 파트너 같이 뛴 횟수 안내 -->
+<div class="modal-bg" id="modalPairWarn">
+    <div class="modal modal-sm">
+        <div class="modal-top"><h3><i data-lucide="alert-triangle"></i>고정 파트너 안내</h3><button class="btn-x" onclick="closeModal('modalPairWarn')">&times;</button></div>
+        <div class="modal-mid">
+            <div class="del-warn pair-warn">
+                <div class="del-name" id="pairWarnName"></div>
+                <div class="del-info" id="pairWarnInfo"></div>
+            </div>
+            <p class="modal-desc" style="margin-top:12px;text-align:center">그래도 매칭에 추가하시겠습니까?</p>
+        </div>
+        <div class="modal-bot">
+            <button class="btn btn-ghost-sm" onclick="closeModal('modalPairWarn')">취소</button>
+            <div style="flex:1"></div>
+            <button class="btn btn-primary-sm" onclick="closeModal('modalPairWarn');selectPair(_pendingPair,true)">추가</button>
         </div>
     </div>
 </div>
